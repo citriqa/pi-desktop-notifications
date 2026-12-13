@@ -38,7 +38,7 @@
     "@types/node": "^22.0.0",
     "husky": "^9.1.7",
     "lint-staged": "^17.6.0",
-    "oxfmt": "^0.81.0",
+    "oxfmt": "^0.82.0",
     "oxlint": "^1.85.0",
     "typescript": "^5.7.0"
   },
