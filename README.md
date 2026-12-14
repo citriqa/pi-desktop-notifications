@@ -94,16 +94,29 @@ The first available backend is used; on failure the chain falls through:
   present. If no native backend exists, OSC 777/99 sequences are emitted for
   supporting terminals (Ghostty, iTerm2, WezTerm, Kitty, rxvt-unicode).
 
+### Terminal-owned notifications
+
+A notification created by the terminal itself (OSC 777/99) is linked to the
+window and tab the program runs in, so clicking it raises exactly that tab. One
+sent through `notify-send` or `osascript` has no such link: clicking it does
+nothing, or raises whichever window of the application was used last. With
+`PI_NOTIFY_BACKEND=auto` (the default) the terminal goes first when it
+identifies itself as Ghostty (`TERM_PROGRAM=ghostty` or `GHOSTTY_RESOURCES_DIR`)
+or kitty (`KITTY_WINDOW_ID`), and the native notifier is the fallback. Inside
+tmux or screen the sequence is swallowed unless passthrough is configured, so
+the native notifier stays first there.
+
 ## Configuration (environment variables)
 
-| Variable                 | Default  | Description                                                                          |
-| ------------------------ | -------- | ------------------------------------------------------------------------------------ |
-| `PI_NOTIFY`              | `1`      | Master switch; `0` starts disabled                                                   |
-| `PI_NOTIFY_SOUND`        | `Glass`  | macOS sound name (`none` or empty to disable)                                        |
-| `PI_NOTIFY_URGENCY`      | `normal` | Linux urgency: `low`, `normal`, `critical`                                           |
-| `PI_NOTIFY_PROMPT`       | `1`      | Notify when blocked on an extension dialog; `0` disables                             |
-| `PI_NOTIFY_ABORT`        | `0`      | Also notify when a run is aborted; set to `1` or `true` (case-insensitive) to enable |
-| `PI_NOTIFY_MIN_INTERVAL` | `1500`   | Minimum milliseconds between two notifications; `0` disables the throttle            |
+| Variable                 | Default  | Description                                                                                            |
+| ------------------------ | -------- | ------------------------------------------------------------------------------------------------------ |
+| `PI_NOTIFY`              | `1`      | Master switch; `0` starts disabled                                                                     |
+| `PI_NOTIFY_SOUND`        | `Glass`  | macOS sound name (`none` or empty to disable)                                                          |
+| `PI_NOTIFY_URGENCY`      | `normal` | Linux urgency: `low`, `normal`, `critical`                                                             |
+| `PI_NOTIFY_PROMPT`       | `1`      | Notify when blocked on an extension dialog; `0` disables                                               |
+| `PI_NOTIFY_ABORT`        | `0`      | Also notify when a run is aborted; set to `1` or `true` (case-insensitive) to enable                   |
+| `PI_NOTIFY_MIN_INTERVAL` | `1500`   | Minimum milliseconds between two notifications; `0` disables the throttle                              |
+| `PI_NOTIFY_BACKEND`      | `auto`   | `auto` prefers the terminal's own notification in Ghostty and kitty; `osc` always does; `native` never |
 
 Example:
 

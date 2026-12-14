@@ -12,6 +12,7 @@ import {
   readConfig,
   sendOsc,
   sendWithBackend,
+  terminalOwnsNotifications,
   toSnippet,
 } from "../index.ts";
 import type { NotifyConfig } from "../index.ts";
@@ -245,37 +246,49 @@ test("sendOsc: writes OSC 99 title/body split for Kitty", () => {
 // ---------------------------------------------------------------------------
 
 test("backendCandidates: darwin probes terminal-notifier then osascript", async () => {
-  await withPlatform("darwin", async () => {
-    const { pi, execLog } = fakePi();
-    assert.deepEqual(await backendCandidates(pi, true), ["terminal-notifier", "osascript", "osc"]);
-    assert.deepEqual(
-      execLog.map((call) => [call.cmd, call.args]),
-      [
-        ["which", ["terminal-notifier"]],
-        ["which", ["osascript"]],
-      ],
-    );
+  await withEnv({}, async () => {
+    await withPlatform("darwin", async () => {
+      const { pi, execLog } = fakePi();
+      assert.deepEqual(await backendCandidates(pi, true), [
+        "terminal-notifier",
+        "osascript",
+        "osc",
+      ]);
+      assert.deepEqual(
+        execLog.map((call) => [call.cmd, call.args]),
+        [
+          ["which", ["terminal-notifier"]],
+          ["which", ["osascript"]],
+        ],
+      );
+    });
   });
 });
 
 test("backendCandidates: linux probes notify-send then dunstify", async () => {
-  await withPlatform("linux", async () => {
-    const { pi } = fakePi();
-    assert.deepEqual(await backendCandidates(pi, true), ["notify-send", "dunstify", "osc"]);
+  await withEnv({}, async () => {
+    await withPlatform("linux", async () => {
+      const { pi } = fakePi();
+      assert.deepEqual(await backendCandidates(pi, true), ["notify-send", "dunstify", "osc"]);
+    });
   });
 });
 
 test("backendCandidates: no native notifier means OSC only", async () => {
-  await withPlatform("linux", async () => {
-    const { pi } = fakePi({ code: 1, stdout: "" });
-    assert.deepEqual(await backendCandidates(pi, true), ["osc"]);
+  await withEnv({}, async () => {
+    await withPlatform("linux", async () => {
+      const { pi } = fakePi({ code: 1, stdout: "" });
+      assert.deepEqual(await backendCandidates(pi, true), ["osc"]);
+    });
   });
 });
 
 test("backendCandidates: unsupported platforms get OSC only", async () => {
-  await withPlatform("freebsd", async () => {
-    const { pi } = fakePi();
-    assert.deepEqual(await backendCandidates(pi, true), ["osc"]);
+  await withEnv({}, async () => {
+    await withPlatform("freebsd", async () => {
+      const { pi } = fakePi();
+      assert.deepEqual(await backendCandidates(pi, true), ["osc"]);
+    });
   });
 });
 
@@ -362,4 +375,68 @@ test("sendWithBackend: returns false when the backend exits non-zero", async () 
   const { pi } = fakePi({ code: 1, stdout: "" });
   const ok = await sendWithBackend(pi, "notify-send", "T", "B", baseConfig);
   assert.equal(ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// Terminal-owned notifications
+// ---------------------------------------------------------------------------
+
+test("terminalOwnsNotifications: Ghostty and kitty are detected from their own variables", () => {
+  assert.equal(terminalOwnsNotifications({ TERM_PROGRAM: "ghostty" }), true);
+  assert.equal(terminalOwnsNotifications({ GHOSTTY_RESOURCES_DIR: "/usr/share/ghostty" }), true);
+  assert.equal(terminalOwnsNotifications({ KITTY_WINDOW_ID: "3" }), true);
+});
+
+test("terminalOwnsNotifications: other terminals are not assumed to support it", () => {
+  assert.equal(terminalOwnsNotifications({}), false);
+  assert.equal(terminalOwnsNotifications({ TERM_PROGRAM: "kgx" }), false);
+  assert.equal(terminalOwnsNotifications({ TERM_PROGRAM: "Apple_Terminal" }), false);
+});
+
+test("terminalOwnsNotifications: tmux and screen swallow the sequence, so never prefer it there", () => {
+  assert.equal(
+    terminalOwnsNotifications({ TERM_PROGRAM: "ghostty", TMUX: "/tmp/tmux-1/default" }),
+    false,
+  );
+  assert.equal(terminalOwnsNotifications({ KITTY_WINDOW_ID: "3", STY: "1234.pts-0.host" }), false);
+});
+
+test("backendCandidates: a terminal that owns notifications goes before the native notifier", async () => {
+  await withPlatform("linux", async () => {
+    await withEnv({ TERM_PROGRAM: "ghostty" }, async () => {
+      const { pi } = fakePi();
+      assert.deepEqual(await backendCandidates(pi, true), ["osc", "notify-send", "dunstify"]);
+    });
+  });
+});
+
+test("backendCandidates: PI_NOTIFY_BACKEND=native keeps the native notifier first", async () => {
+  await withPlatform("linux", async () => {
+    await withEnv({ TERM_PROGRAM: "ghostty", PI_NOTIFY_BACKEND: "native" }, async () => {
+      const { pi } = fakePi();
+      assert.deepEqual(await backendCandidates(pi, true), ["notify-send", "dunstify", "osc"]);
+    });
+  });
+});
+
+test("backendCandidates: PI_NOTIFY_BACKEND=osc forces the terminal first anywhere", async () => {
+  await withPlatform("darwin", async () => {
+    await withEnv({ PI_NOTIFY_BACKEND: "OSC" }, async () => {
+      const { pi } = fakePi();
+      assert.deepEqual(await backendCandidates(pi, true), [
+        "osc",
+        "terminal-notifier",
+        "osascript",
+      ]);
+    });
+  });
+});
+
+test("backendCandidates: a terminal that owns notifications is not preferred under tmux", async () => {
+  await withPlatform("linux", async () => {
+    await withEnv({ TERM_PROGRAM: "ghostty", TMUX: "/tmp/tmux-1/default" }, async () => {
+      const { pi } = fakePi();
+      assert.deepEqual(await backendCandidates(pi, true), ["notify-send", "dunstify", "osc"]);
+    });
+  });
 });

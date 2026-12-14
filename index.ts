@@ -87,9 +87,31 @@ async function hasBinary(pi: ExtensionAPI, bin: string, force = false): Promise<
   return found;
 }
 
-/** Ordered backend candidates for the current platform. */
+/**
+ * Whether the hosting terminal turns OSC 777/99 into its own desktop
+ * notification. A notification the terminal creates is linked to the window and
+ * tab the program runs in, so clicking it raises exactly that tab; one sent
+ * through notify-send or osascript has no such link. Detected from variables
+ * the terminal itself exports. Disabled under tmux and screen: they swallow the
+ * sequence unless passthrough is configured, and the terminal's variables leak
+ * into them.
+ */
+export function terminalOwnsNotifications(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.TMUX || env.STY) return false;
+  return env.TERM_PROGRAM === "ghostty" || !!env.GHOSTTY_RESOURCES_DIR || !!env.KITTY_WINDOW_ID;
+}
+
+/**
+ * Ordered backend candidates for the current platform. PI_NOTIFY_BACKEND picks
+ * the strategy: `auto` (default) puts the terminal first when it owns
+ * notifications, `osc` always does, `native` never does.
+ */
 export async function backendCandidates(pi: ExtensionAPI, force = false): Promise<Backend[]> {
   const out: Backend[] = [];
+  const preference = (process.env.PI_NOTIFY_BACKEND ?? "auto").toLowerCase();
+  if (preference === "osc" || (preference === "auto" && terminalOwnsNotifications())) {
+    out.push("osc");
+  }
   if (process.platform === "darwin") {
     if (await hasBinary(pi, "terminal-notifier", force)) out.push("terminal-notifier");
     if (await hasBinary(pi, "osascript", force)) out.push("osascript");
@@ -97,7 +119,7 @@ export async function backendCandidates(pi: ExtensionAPI, force = false): Promis
     if (await hasBinary(pi, "notify-send", force)) out.push("notify-send");
     if (await hasBinary(pi, "dunstify", force)) out.push("dunstify");
   }
-  out.push("osc");
+  if (!out.includes("osc")) out.push("osc");
   return out;
 }
 
@@ -365,13 +387,14 @@ export default function (pi: ExtensionAPI) {
           const title = `Pi · ${projectName(ctx.cwd)}`;
           const body = arg || "Test notification — it works!";
           const result = await sendNotification(pi, ctx, config, title, body);
-          if (result.delivered && result.backend && result.backend !== "osc") {
-            ctx.ui.notify(`Test notification sent via ${BACKEND_LABELS[result.backend]}`, "info");
-          } else if (result.delivered) {
+          const oscPreferred = (await backendCandidates(pi))[0] === "osc";
+          if (result.delivered && result.backend === "osc" && !oscPreferred) {
             ctx.ui.notify(
               "No native notifier found; sent via terminal escape sequence (OSC)",
               "warning",
             );
+          } else if (result.delivered && result.backend) {
+            ctx.ui.notify(`Test notification sent via ${BACKEND_LABELS[result.backend]}`, "info");
           } else {
             ctx.ui.notify(`Test failed: ${result.error ?? "no backend available"}`, "error");
           }
@@ -379,8 +402,9 @@ export default function (pi: ExtensionAPI) {
         }
         case "status": {
           const candidates = await backendCandidates(pi);
+          // The trailing OSC entry is only a fallback; list it when it is preferred.
           const backendList = candidates
-            .filter((b) => b !== "osc")
+            .filter((b, i) => b !== "osc" || i === 0)
             .map((b) => BACKEND_LABELS[b])
             .join(", ");
           ctx.ui.notify(

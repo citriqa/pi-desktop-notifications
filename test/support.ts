@@ -12,24 +12,40 @@ export const CONFIG_ENV_KEYS = [
   "PI_NOTIFY_PROMPT",
   "PI_NOTIFY_ABORT",
   "PI_NOTIFY_MIN_INTERVAL",
+  "PI_NOTIFY_BACKEND",
 ] as const;
 
-export type ConfigEnvKey = (typeof CONFIG_ENV_KEYS)[number];
+/**
+ * Variables the extension reads to detect the hosting terminal. They describe
+ * whichever terminal runs the suite, so withEnv clears them: otherwise results
+ * would depend on where the tests are started.
+ */
+export const TERMINAL_ENV_KEYS = [
+  "TERM_PROGRAM",
+  "GHOSTTY_RESOURCES_DIR",
+  "KITTY_WINDOW_ID",
+  "TMUX",
+  "STY",
+] as const;
 
-/** Run `fn` with a controlled set of PI_NOTIFY_* env vars, restoring afterwards. */
+const MANAGED_ENV_KEYS = [...CONFIG_ENV_KEYS, ...TERMINAL_ENV_KEYS] as const;
+
+export type ConfigEnvKey = (typeof MANAGED_ENV_KEYS)[number];
+
+/** Run `fn` with a controlled set of PI_NOTIFY_* and terminal env vars, restoring afterwards. */
 export function withEnv(
   vars: Partial<Record<ConfigEnvKey, string>>,
   fn: () => void | Promise<void>,
 ): void | Promise<void> {
   const saved = new Map<string, string | undefined>();
-  for (const key of CONFIG_ENV_KEYS) saved.set(key, process.env[key]);
-  for (const key of CONFIG_ENV_KEYS) {
+  for (const key of MANAGED_ENV_KEYS) saved.set(key, process.env[key]);
+  for (const key of MANAGED_ENV_KEYS) {
     const value = vars[key];
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
   const restore = () => {
-    for (const key of CONFIG_ENV_KEYS) {
+    for (const key of MANAGED_ENV_KEYS) {
       const value = saved.get(key);
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
