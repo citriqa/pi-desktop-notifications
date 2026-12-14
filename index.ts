@@ -35,6 +35,8 @@ export interface NotifyConfig {
   notifyOnAbort: boolean;
   /** Min milliseconds between two notifications, anti-spam; 0 disables (PI_NOTIFY_MIN_INTERVAL). */
   minIntervalMs: number;
+  /** Notify even while the terminal has focus (PI_NOTIFY_WHEN_FOCUSED, default off). */
+  notifyWhenFocused: boolean;
 }
 
 export function readConfig(): NotifyConfig {
@@ -54,6 +56,7 @@ export function readConfig(): NotifyConfig {
     notifyOnPrompt: env.PI_NOTIFY_PROMPT !== "0",
     notifyOnAbort: abortFlag === "1" || abortFlag === "true",
     minIntervalMs: Number.isNaN(minInterval) ? 1500 : Math.max(0, minInterval),
+    notifyWhenFocused: ["1", "true"].includes((env.PI_NOTIFY_WHEN_FOCUSED ?? "").toLowerCase()),
   };
 }
 
@@ -246,6 +249,38 @@ export function extractLastAssistantText(messages: unknown[]): string {
   return "";
 }
 
+// Terminal focus reporting (xterm DECSET 1004): the terminal writes FOCUS_IN /
+// FOCUS_OUT to stdin when its window or tab gains or loses focus. It is the only
+// focus signal that works on Wayland, where no client can query the focused
+// window, and it needs no compositor or desktop API.
+export const FOCUS_REPORTING_ON = "\x1b[?1004h";
+export const FOCUS_REPORTING_OFF = "\x1b[?1004l";
+export const FOCUS_IN = "\x1b[I";
+export const FOCUS_OUT = "\x1b[O";
+
+/**
+ * Fold one stdin chunk into the tracked focus state. A chunk can batch several
+ * sequences (mouse reports followed by a focus report, say), so the last focus
+ * report in it wins. Returns `current` unchanged when the chunk says nothing
+ * about focus.
+ *
+ * `undefined` means the terminal has not reported focus yet. Terminals without
+ * focus reporting never will, and treating their keystrokes as focus would
+ * silence every notification for good, because no focus-out ever follows. So
+ * keystrokes only count once a report has proved the terminal supports them.
+ */
+export function nextFocusState(current: boolean | undefined, chunk: string): boolean | undefined {
+  const lastIn = chunk.lastIndexOf(FOCUS_IN);
+  const lastOut = chunk.lastIndexOf(FOCUS_OUT);
+  if (lastIn !== -1 || lastOut !== -1) return lastIn > lastOut;
+  // Plain keystrokes only arrive while the terminal has focus, so they correct
+  // a focus-in that was missed. Escape sequences do not count: mouse motion and
+  // terminal replies (colours, device attributes) arrive while the window is
+  // unfocused too.
+  if (current !== undefined && chunk.length > 0 && !chunk.includes("\x1b")) return true;
+  return current;
+}
+
 const PROMPT_KIND_LABELS: Record<string, string> = {
   select: "a choice",
   confirm: "a confirmation",
@@ -266,6 +301,15 @@ export default function (pi: ExtensionAPI) {
   let lastOutcome: "completed" | "aborted" | "error" | undefined;
   let lastAssistantText = "";
   let lastNotifiedAt = 0;
+  // undefined until the first signal: an unknown state notifies instead of
+  // silently dropping the notification.
+  let terminalFocused: boolean | undefined;
+  let stopFocusTracking: (() => void) | undefined;
+
+  /** True when the user is looking at this terminal, so a notification is redundant. */
+  function suppressedByFocus(): boolean {
+    return terminalFocused === true && !config.notifyWhenFocused;
+  }
 
   /** Suppress duplicate notifications fired within the cooldown window. */
   function throttled(): boolean {
@@ -275,13 +319,49 @@ export default function (pi: ExtensionAPI) {
     return false;
   }
 
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
     agentRunning = false;
     lastOutcome = undefined;
     lastAssistantText = "";
+
+    // Only the TUI owns a terminal: in RPC mode stdin carries JSON commands.
+    if (ctx.mode !== "tui") return;
+    stopFocusTracking?.();
+    // Idempotent; Pi's fullscreen mode may already have enabled it.
+    process.stdout.write(FOCUS_REPORTING_ON);
+
+    // The state comes from a raw stdin tap, not onTerminalInput: in fullscreen
+    // mode Pi's own viewport listener is registered first and consumes the focus
+    // reports, so extension listeners never see them.
+    const onStdin = (chunk: Buffer | string) => {
+      terminalFocused = nextFocusState(terminalFocused, String(chunk));
+    };
+    process.stdin.on("data", onStdin);
+
+    // Outside fullscreen mode Pi does not handle the reports itself, so they
+    // would reach the editor as literal text. Consume them there.
+    const unsubscribe = ctx.ui.onTerminalInput((data) =>
+      data === FOCUS_IN || data === FOCUS_OUT ? { consume: true } : undefined,
+    );
+    stopFocusTracking = () => {
+      process.stdin.removeListener("data", onStdin);
+      unsubscribe();
+      stopFocusTracking = undefined;
+    };
+  });
+
+  pi.on("session_shutdown", (event) => {
+    const wasTracking = stopFocusTracking !== undefined;
+    stopFocusTracking?.();
+    // Only on quit: for reload/new/resume/fork the next session_start enables it
+    // again, and turning it off in between would break Pi's own fullscreen tracking.
+    if (wasTracking && event.reason === "quit") process.stdout.write(FOCUS_REPORTING_OFF);
   });
 
   pi.on("before_agent_start", () => {
+    // Pi's DISABLE_MOUSE (sent when it leaves fullscreen mode) includes ?1004l,
+    // which silently turns focus reporting off mid-session; assert it every run.
+    if (stopFocusTracking) process.stdout.write(FOCUS_REPORTING_ON);
     agentRunning = true;
     lastAssistantText = "";
   });
@@ -302,7 +382,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_settled", async (_event, ctx) => {
     agentRunning = false;
-    if (!enabled || throttled()) return;
+    if (!enabled || suppressedByFocus() || throttled()) return;
 
     const project = projectName(ctx.cwd);
     const title = `Pi · ${project}`;
@@ -326,7 +406,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("ui_prompt_start", async (event, ctx) => {
     if (!enabled || !config.notifyOnPrompt) return;
     if (!agentRunning) return; // user typed the command interactively; they're present
-    if (throttled()) return;
+    if (suppressedByFocus() || throttled()) return;
 
     const project = projectName(ctx.cwd);
     const title = `Pi needs your input · ${project}`;
@@ -386,6 +466,7 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.notify(
             `Desktop notifications: ${enabled ? "on" : "off"}` +
               ` · backend: ${backendList || "terminal OSC fallback only"}` +
+              ` · terminal focus: ${terminalFocused === undefined ? "unknown" : terminalFocused ? "yes" : "no"}` +
               ` (test with /notify test)`,
             "info",
           );

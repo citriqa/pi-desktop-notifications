@@ -55,7 +55,7 @@ delivered it.
 
 | Command                       | Effect                                             |
 | ----------------------------- | -------------------------------------------------- |
-| `/notify` or `/notify status` | Show enabled state and detected backend            |
+| `/notify` or `/notify status` | Show enabled state, detected backend and focus     |
 | `/notify on` / `/notify off`  | Enable/disable for this session                    |
 | `/notify test [message]`      | Send a test notification (re-probes for notifiers) |
 
@@ -71,6 +71,19 @@ run is active.
 Notifications are throttled (default 1.5 s minimum between two) to avoid
 storms, and a failed backend falls through to the next one — a notification
 problem can never break the agent.
+
+### Terminal focus
+
+A notification is redundant while you are looking at the terminal, so none is
+sent while it has focus. The extension asks the terminal to report focus
+changes (xterm focus reporting, `ESC[?1004h`), which is the only signal that
+works on Wayland, where no program can query the focused window, and it needs
+no desktop-specific API. Until the terminal sends its first report the state is
+unknown and notifications are sent. Only the interactive TUI tracks focus.
+`/notify test` always sends, and `/notify status` shows the tracked state.
+
+Terminals without focus reporting never send a signal, so they keep notifying
+as before. Set `PI_NOTIFY_WHEN_FOCUSED=1` to notify regardless.
 
 ## Notification backends
 
@@ -104,6 +117,7 @@ The first available backend is used; on failure the chain falls through:
 | `PI_NOTIFY_PROMPT`       | `1`      | Notify when blocked on an extension dialog; `0` disables                             |
 | `PI_NOTIFY_ABORT`        | `0`      | Also notify when a run is aborted; set to `1` or `true` (case-insensitive) to enable |
 | `PI_NOTIFY_MIN_INTERVAL` | `1500`   | Minimum milliseconds between two notifications; `0` disables the throttle            |
+| `PI_NOTIFY_WHEN_FOCUSED` | `0`      | Also notify while the terminal has focus; set to `1` or `true` to enable             |
 
 Example:
 

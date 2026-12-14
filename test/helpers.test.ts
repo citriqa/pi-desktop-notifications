@@ -8,6 +8,9 @@ import {
   appleScriptEscape,
   backendCandidates,
   extractLastAssistantText,
+  FOCUS_IN,
+  FOCUS_OUT,
+  nextFocusState,
   projectName,
   readConfig,
   sendOsc,
@@ -30,6 +33,7 @@ test("readConfig: defaults with no PI_NOTIFY_* vars set", () => {
       notifyOnPrompt: true,
       notifyOnAbort: false,
       minIntervalMs: 1500,
+      notifyWhenFocused: false,
     });
   });
 });
@@ -290,6 +294,7 @@ const baseConfig: NotifyConfig = {
   notifyOnPrompt: true,
   notifyOnAbort: false,
   minIntervalMs: 1500,
+  notifyWhenFocused: false,
 };
 
 test("sendWithBackend: notify-send args carry app, urgency, icon, title, body", async () => {
@@ -362,4 +367,54 @@ test("sendWithBackend: returns false when the backend exits non-zero", async () 
   const { pi } = fakePi({ code: 1, stdout: "" });
   const ok = await sendWithBackend(pi, "notify-send", "T", "B", baseConfig);
   assert.equal(ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// Focus tracking
+// ---------------------------------------------------------------------------
+
+test("readConfig: PI_NOTIFY_WHEN_FOCUSED opts in with 1 or true (case-insensitive)", () => {
+  withEnv({}, () => assert.equal(readConfig().notifyWhenFocused, false));
+  withEnv({ PI_NOTIFY_WHEN_FOCUSED: "1" }, () =>
+    assert.equal(readConfig().notifyWhenFocused, true),
+  );
+  withEnv({ PI_NOTIFY_WHEN_FOCUSED: "TRUE" }, () =>
+    assert.equal(readConfig().notifyWhenFocused, true),
+  );
+  withEnv({ PI_NOTIFY_WHEN_FOCUSED: "0" }, () =>
+    assert.equal(readConfig().notifyWhenFocused, false),
+  );
+});
+
+test("nextFocusState: focus reports set the state", () => {
+  assert.equal(nextFocusState(undefined, FOCUS_IN), true);
+  assert.equal(nextFocusState(true, FOCUS_OUT), false);
+  assert.equal(nextFocusState(false, FOCUS_IN), true);
+});
+
+test("nextFocusState: the last report in a batched chunk wins", () => {
+  assert.equal(nextFocusState(true, `${FOCUS_IN}${FOCUS_OUT}`), false);
+  assert.equal(nextFocusState(false, `${FOCUS_OUT}${FOCUS_IN}`), true);
+  // Mouse reports batched ahead of a focus report, as terminals deliver them.
+  assert.equal(nextFocusState(false, `\x1b[<35;33;34M\x1b[<35;36;33M${FOCUS_IN}`), true);
+});
+
+test("nextFocusState: keystrokes correct a missed focus-in once focus reports are known", () => {
+  assert.equal(nextFocusState(false, "hello"), true);
+  assert.equal(nextFocusState(true, "a"), true);
+});
+
+test("nextFocusState: keystrokes alone never establish focus", () => {
+  // A terminal without focus reporting never sends a focus-out, so treating its
+  // keystrokes as focus would silence every notification for good.
+  assert.equal(nextFocusState(undefined, "a"), undefined);
+  assert.equal(nextFocusState(undefined, "hello"), undefined);
+});
+
+test("nextFocusState: escape sequences without a focus report change nothing", () => {
+  // Mouse motion and terminal replies arrive while the window is unfocused too.
+  assert.equal(nextFocusState(false, "\x1b[<35;33;34M"), false);
+  assert.equal(nextFocusState(undefined, "\x1b]10;rgb:0000/0000/0000\x07"), undefined);
+  assert.equal(nextFocusState(true, "\x1b[?61;1;21c"), true);
+  assert.equal(nextFocusState(false, ""), false);
 });

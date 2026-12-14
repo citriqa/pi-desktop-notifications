@@ -12,6 +12,7 @@ export const CONFIG_ENV_KEYS = [
   "PI_NOTIFY_PROMPT",
   "PI_NOTIFY_ABORT",
   "PI_NOTIFY_MIN_INTERVAL",
+  "PI_NOTIFY_WHEN_FOCUSED",
 ] as const;
 
 export type ConfigEnvKey = (typeof CONFIG_ENV_KEYS)[number];
@@ -112,4 +113,75 @@ export function withCapturedStdout(isTTY: boolean, fn: () => void): string {
     else delete (process.stdout as { isTTY?: unknown }).isTTY;
   }
   return captured;
+}
+
+export interface FakeTerminal {
+  /** Everything written to stdout while the fake was installed. */
+  written: string[];
+  /** Deliver `chunk` to every `data` listener registered on stdin. */
+  emitStdin: (chunk: string) => void;
+  /** Number of `data` listeners currently registered on stdin. */
+  stdinListeners: () => number;
+}
+
+type DataListener = (chunk: Buffer | string) => void;
+type AnyMethod = (...args: unknown[]) => unknown;
+
+/** Override `target[key]` and return a function that restores the exact prior state. */
+function override(target: object, key: string, value: unknown): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { value, configurable: true, writable: true });
+  return () => {
+    if (descriptor) Object.defineProperty(target, key, descriptor);
+    else delete (target as Record<string, unknown>)[key];
+  };
+}
+
+/**
+ * Run `fn` with stdout writes captured and stdin `data` listeners recorded, so
+ * tests can drive the focus tracking without reading the real stdin (a real
+ * `data` listener would start flowing mode and keep the test process alive) or
+ * writing escape sequences into the test runner's output.
+ */
+export async function withFakeTerminal(
+  fn: (terminal: FakeTerminal) => Promise<void> | void,
+): Promise<void> {
+  const written: string[] = [];
+  const listeners = new Set<DataListener>();
+  const stdin = process.stdin;
+  const originalOn = stdin.on;
+  const originalRemoveListener = stdin.removeListener;
+
+  const restores = [
+    override(process.stdout, "write", (chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    }),
+    override(stdin, "on", function (this: unknown, event: string, listener: DataListener) {
+      if (event !== "data") return (originalOn as AnyMethod).call(stdin, event, listener);
+      listeners.add(listener);
+      return stdin;
+    }),
+    override(
+      stdin,
+      "removeListener",
+      function (this: unknown, event: string, listener: DataListener) {
+        if (event !== "data")
+          return (originalRemoveListener as AnyMethod).call(stdin, event, listener);
+        listeners.delete(listener);
+        return stdin;
+      },
+    ),
+  ];
+  try {
+    await fn({
+      written,
+      emitStdin: (chunk) => {
+        for (const listener of listeners) listener(Buffer.from(chunk));
+      },
+      stdinListeners: () => listeners.size,
+    });
+  } finally {
+    for (const restore of restores.reverse()) restore();
+  }
 }

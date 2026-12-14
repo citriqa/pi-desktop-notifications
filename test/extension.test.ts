@@ -5,9 +5,9 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import factory from "../index.ts";
+import factory, { backendCandidates } from "../index.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { withEnv, withPlatform } from "./support.ts";
+import { withEnv, withFakeTerminal, withPlatform } from "./support.ts";
 import type { ExecCall } from "./support.ts";
 
 // Deterministic platform: the default-flow assertions below are darwin-shaped
@@ -27,15 +27,19 @@ interface Harness {
   fire: (event: string, payload?: Record<string, unknown>) => Promise<void>;
   notifySends: () => ExecCall[];
   runCommand: (input: string) => Promise<void>;
+  /** Offer `data` to the registered terminal-input listeners; returns the first result. */
+  terminalInput: (data: string) => { consume?: boolean } | undefined;
+  inputListeners: () => number;
 }
 
 function createHarness(
-  options: { execCode?: number; execThrows?: boolean; isIdle?: boolean } = {},
+  options: { execCode?: number; execThrows?: boolean; isIdle?: boolean; mode?: string } = {},
 ): Harness {
   const handlers = new Map<string, Handler[]>();
   const commands = new Map<string, Handler>();
   const execLog: ExecCall[] = [];
   const uiMessages: Array<{ message: string; level: string }> = [];
+  const inputHandlers = new Set<(data: string) => { consume?: boolean } | undefined>();
 
   const fake = {
     on(event: string, handler: Handler) {
@@ -60,8 +64,13 @@ function createHarness(
 
   const ctxBase = {
     cwd: "/home/me/my-proj",
+    mode: options.mode,
     isIdle: () => options.isIdle ?? true,
     ui: {
+      onTerminalInput: (handler: (data: string) => { consume?: boolean } | undefined) => {
+        inputHandlers.add(handler);
+        return () => inputHandlers.delete(handler);
+      },
       notify: (message: string, level?: string) => {
         uiMessages.push({ message, level: level ?? "info" });
       },
@@ -84,6 +93,14 @@ function createHarness(
       assert.ok(handler, "/notify command must be registered");
       await handler(input, ctxBase as unknown as ExtensionContext);
     },
+    terminalInput(data) {
+      for (const handler of inputHandlers) {
+        const result = handler(data);
+        if (result) return result;
+      }
+      return undefined;
+    },
+    inputListeners: () => inputHandlers.size,
   };
   return harness;
 }
@@ -358,5 +375,281 @@ test("/notify test reports an error when no backend works", async () => {
       h.uiMessages.some((m) => m.level === "error" && m.message.startsWith("Test failed")),
       true,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Terminal focus: no notification while the terminal is already in front
+// ---------------------------------------------------------------------------
+
+/**
+ * A TUI-mode harness with a fresh backend probe cache. The cache is module
+ * state in index.ts, so an earlier test whose exec threw would otherwise leave
+ * every later test without a native backend.
+ */
+async function createTuiHarness(): Promise<Harness> {
+  const h = createHarness({ mode: "tui" });
+  await backendCandidates(h.pi, true);
+  h.execLog.length = 0;
+  return h;
+}
+
+test("session_start in TUI mode enables focus reporting and listens on stdin", async () => {
+  await withFakeTerminal(async (terminal) => {
+    const h = await createTuiHarness();
+    factory(h.pi);
+    await h.fire("session_start");
+
+    assert.deepEqual(terminal.written, ["\x1b[?1004h"]);
+    assert.equal(terminal.stdinListeners(), 1);
+    await h.fire("session_shutdown", { reason: "reload" });
+  });
+});
+
+test("session_start outside TUI mode leaves the terminal and stdin alone", async () => {
+  // In RPC mode stdin carries JSON commands, not keystrokes.
+  for (const mode of ["rpc", "json", "print", undefined]) {
+    await withFakeTerminal(async (terminal) => {
+      const h = createHarness({ mode });
+      factory(h.pi);
+      await h.fire("session_start");
+
+      assert.deepEqual(terminal.written, []);
+      assert.equal(terminal.stdinListeners(), 0);
+      assert.equal(h.inputListeners(), 0);
+    });
+  }
+});
+
+test("a settled run is silent while the terminal has focus", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("\x1b[I");
+      await settle(h, { messages: [{ role: "assistant", content: "done" }] });
+
+      assert.equal(h.notifySends().length, 0);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("a settled run notifies once the terminal loses focus", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("\x1b[I");
+      terminal.emitStdin("\x1b[O");
+      await settle(h, { messages: [{ role: "assistant", content: "done" }] });
+
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("an unknown focus state still notifies", async () => {
+  await withFakeTerminal(async () => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      await settle(h, { messages: [{ role: "assistant", content: "done" }] });
+
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("keystrokes alone leave the state unknown, so a terminal without focus reporting keeps notifying", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("x");
+      await settle(h);
+
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("once focus reports are known, a keystroke counts as focus", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("\x1b[O");
+      terminal.emitStdin("x");
+      await settle(h);
+
+      assert.equal(h.notifySends().length, 0);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("mouse reports and terminal replies do not mark an unfocused terminal as focused", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("\x1b[O");
+      terminal.emitStdin("\x1b[<35;33;34M");
+      terminal.emitStdin("\x1b]10;rgb:0000/0000/0000\x07");
+      await settle(h);
+
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("a blocking prompt is silent while the terminal has focus", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      await h.fire("before_agent_start");
+      terminal.emitStdin("\x1b[I");
+      await h.fire("ui_prompt_start", { kind: "confirm", title: "Delete everything?" });
+      assert.equal(h.notifySends().length, 0);
+
+      terminal.emitStdin("\x1b[O");
+      await h.fire("ui_prompt_start", { kind: "confirm", title: "Delete everything?" });
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("PI_NOTIFY_WHEN_FOCUSED=1 notifies even while the terminal has focus", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({ PI_NOTIFY_WHEN_FOCUSED: "1" }, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("\x1b[I");
+      await settle(h);
+
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("a focused terminal does not consume the throttle for the next notification", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({ PI_NOTIFY_MIN_INTERVAL: "60000" }, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("\x1b[I");
+      await settle(h);
+      terminal.emitStdin("\x1b[O");
+      await settle(h);
+
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("/notify test is never suppressed by focus", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+      terminal.emitStdin("\x1b[I");
+      await h.runCommand("test");
+
+      assert.equal(h.notifySends().length, 1);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("/notify status reports the tracked focus state", async () => {
+  await withFakeTerminal(async (terminal) => {
+    await withEnv({}, async () => {
+      const h = await createTuiHarness();
+      factory(h.pi);
+      await h.fire("session_start");
+
+      await h.runCommand("status");
+      assert.match(h.uiMessages.at(-1)?.message ?? "", /terminal focus: unknown/);
+      terminal.emitStdin("\x1b[I");
+      await h.runCommand("status");
+      assert.match(h.uiMessages.at(-1)?.message ?? "", /terminal focus: yes/);
+      terminal.emitStdin("\x1b[O");
+      await h.runCommand("status");
+      assert.match(h.uiMessages.at(-1)?.message ?? "", /terminal focus: no/);
+      await h.fire("session_shutdown", { reason: "reload" });
+    });
+  });
+});
+
+test("focus reports are consumed so they never reach the editor", async () => {
+  await withFakeTerminal(async () => {
+    const h = await createTuiHarness();
+    factory(h.pi);
+    await h.fire("session_start");
+
+    assert.deepEqual(h.terminalInput("\x1b[I"), { consume: true });
+    assert.deepEqual(h.terminalInput("\x1b[O"), { consume: true });
+    assert.equal(h.terminalInput("a"), undefined);
+    await h.fire("session_shutdown", { reason: "reload" });
+  });
+});
+
+test("each run re-asserts focus reporting that leaving fullscreen mode turned off", async () => {
+  await withFakeTerminal(async (terminal) => {
+    const h = await createTuiHarness();
+    factory(h.pi);
+    await h.fire("session_start");
+    await h.fire("before_agent_start");
+
+    assert.deepEqual(terminal.written, ["\x1b[?1004h", "\x1b[?1004h"]);
+    await h.fire("session_shutdown", { reason: "reload" });
+  });
+});
+
+test("session_shutdown stops tracking; only quit turns focus reporting off", async () => {
+  await withFakeTerminal(async (terminal) => {
+    const h = await createTuiHarness();
+    factory(h.pi);
+    await h.fire("session_start");
+
+    await h.fire("session_shutdown", { reason: "reload" });
+    assert.equal(terminal.stdinListeners(), 0);
+    assert.equal(h.inputListeners(), 0);
+    assert.deepEqual(terminal.written, ["\x1b[?1004h"]);
+
+    await h.fire("session_start");
+    await h.fire("session_shutdown", { reason: "quit" });
+    assert.equal(terminal.written.at(-1), "\x1b[?1004l");
+  });
+});
+
+test("a repeated session_start does not stack stdin listeners", async () => {
+  await withFakeTerminal(async (terminal) => {
+    const h = await createTuiHarness();
+    factory(h.pi);
+    await h.fire("session_start");
+    await h.fire("session_start");
+
+    assert.equal(terminal.stdinListeners(), 1);
+    await h.fire("session_shutdown", { reason: "reload" });
   });
 });
